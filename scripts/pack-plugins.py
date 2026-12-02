@@ -183,18 +183,28 @@ REQUIRED = {
 #
 # 用「排除 node_modules」的黑名单而不是白名单：新增源文件自动纳入。
 SOURCE_STAMP = {
-    # plugin: (源码目录, 产物目录) —— 都相对插件根
-    "dbx": ("ui", "dist"),
+    # plugin: (源码目录, 产物目录, 额外纳入指纹的共享源文件) —— 都相对插件根
+    #
+    # 额外项是面板从源码目录**之外**引入的模块（真相源在插件根的 lib/）。
+    # 它们变了 dist 也过期，必须一起算进指纹 —— 否则改了共享模块而面板
+    # 那份没重建，这里看不出来（dbx 的共享项正好是危险 SQL 判定，不能漏）。
+    # 清单必须与 ui/vite.config.ts 的 SHARED_SOURCES 一致。
+    "dbx": ("ui", "dist", ["lib/sql-danger.cjs"]),
 }
 
 
-def _source_hash(root: str) -> "tuple[str, int]":
+def _source_hash(root: str, extra: "list[str]" = ()) -> "tuple[str, int]":
     """重算源码指纹，与 vite.config.ts 的实现对齐（见上方注释）。"""
     paths = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != "node_modules"]
         for name in filenames:
             paths.append(os.path.join(dirpath, name))
+    base = os.path.dirname(root)
+    for rel_extra in extra:
+        p = os.path.join(base, rel_extra)
+        if os.path.isfile(p):
+            paths.append(p)
 
     def rel(p: str) -> str:
         return os.path.relpath(p, root).replace(os.sep, "/")
@@ -214,7 +224,8 @@ def check_stamp(plugin: str, allow_stale: bool = False) -> bool:
     entry = SOURCE_STAMP.get(plugin)
     if not entry:
         return True
-    src_rel, out_rel = entry
+    src_rel, out_rel = entry[0], entry[1]
+    extras = entry[2] if len(entry) > 2 else []
     base = os.path.join(PLUGINS_DIR, plugin)
     src_dir = os.path.join(base, src_rel)
     info_path = os.path.join(base, out_rel, "build-info.json")
@@ -234,7 +245,7 @@ def check_stamp(plugin: str, allow_stale: bool = False) -> bool:
         return False
 
     recorded = info.get("sourceHash")
-    actual, count = _source_hash(src_dir)
+    actual, count = _source_hash(src_dir, extras)
     if actual == recorded:
         return True
 
