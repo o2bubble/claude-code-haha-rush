@@ -98,6 +98,11 @@ import { initBuiltinPlugins } from '../plugins/bundled/index.js'
 import { initBundledSkills } from '../skills/bundled/index.js'
 import { storeImage } from '../utils/imageStore.js'
 import { markSlashLoaded, clearSlashLoaded } from '../utils/slashCommandState.js'
+import {
+  createCrossSessionInbox,
+  crossSessionMessageKey,
+  type CrossSessionInbox,
+} from './crossSessionInbox.js'
 import type { Base64ImageSource, ContentBlockParam, ImageBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 
 
@@ -492,10 +497,10 @@ let lastReportedStatus: string | null = null
 /** 轮询间隔。REPL 用的是 1s，保持一致。 */
 const CROSS_SESSION_POLL_MS = 1000
 
-/** 待注入的跨会话消息队列 —— 忙的时候排队，不丢弃。 */
-const crossSessionQueue: Array<{ from: string; text: string }> = []
-
 let crossSessionPollerStarted = false
+
+/** 收件箱状态机的句柄 —— 回合结束时用它立刻排空积压（见 kickCrossSessionDrain）。 */
+let crossSessionInbox: CrossSessionInbox | null = null
 
 /** 把一条跨会话消息包成模型能识别的 XML（`SendMessage` 的 prompt 里承诺的形状）。 */
 export function formatCrossSessionMessage(from: string, text: string): string {
@@ -624,82 +629,86 @@ function startCrossSessionInboxPoll(): void {
   if (crossSessionPollerStarted) return
   crossSessionPollerStarted = true
 
-  const tick = async () => {
-    try {
-      const {
-        readUnreadMessages,
-        markMessagesAsRead,
-      } = await import('../utils/teammateMailbox.js')
+  // 状态机（轮询/排队/排空的正确性）在 crossSessionInbox.ts 里，有单测。
+  // 这里只把真实依赖接上。
+  const inbox = createCrossSessionInbox({
+    readUnread: async () => {
+      const { readUnreadMessages } = await import('../utils/teammateMailbox.js')
       const { SESSION_INBOX_TEAM, sessionAddress } = await import(
         '../utils/sessionPeers.js'
       )
-      const me = sessionAddress(process.pid)
-
-      // 🔴 **忙也要读**，不能像原来那样直接跳过。
-      //
-      // 审批响应恰恰是在"忙"的时候才需要读：本回合正卡在等待审批上，
-      // 不读信箱就永远收不到结果 → 双方互等 → 只能等超时。
-      // （第一版就是这么写的，端到端实测卡死。）
-      //
-      // 读出来的普通文本消息仍然只入队不注入，注入交给
-      // drainCrossSessionQueue（它自己判 busy），所以不会打断当前回合。
-
-      const unread = await readUnreadMessages(me, SESSION_INBOX_TEAM)
-      if (unread.length === 0) return
-
-      // 信箱里混着三种东西，语义完全不同，不能一律当用户消息注入：
-      //   · 普通文本        → 注入成一回合（跨会话对话）
-      //   · permission_request  → 转发给前端弹审批（我是"有界面的那一方"）
-      //   · permission_response → 我在等的结果（我是"无界面的请求方"）
-      for (const m of unread) {
-        const structured = parseStructuredMessage(m.text)
-        if (structured?.type === 'permission_response') {
-          const allow = structured.subtype === 'success'
-          const delivered = deliverMailboxPermission(
-            structured.request_id,
-            allow,
-            structured.updated_input as Record<string, unknown> | undefined,
-          )
-          logForDebugging(
-            `[ide-mode] 收到审批结果 ${structured.request_id} allow=${allow} ` +
-              `(${delivered ? '已送达等待方' : '无人等待，忽略'})`,
-          )
-          continue
-        }
-        if (structured?.type === 'permission_request') {
-          forwardPermissionRequestToGui(structured, m.from)
-          continue
-        }
-        if (typeof m.text === 'string' && m.text.length > 0) {
-          crossSessionQueue.push({ from: m.from, text: m.text })
-        }
+      return readUnreadMessages(sessionAddress(process.pid), SESSION_INBOX_TEAM)
+    },
+    markRead: async (messages) => {
+      // 只标这一批（按 from/timestamp/text 认领）—— 不能用 markMessagesAsRead
+      // 把「读完之后才到的」新消息也顺手标掉（那一瞬间到的消息会直接消失）。
+      const { markMessagesAsReadByPredicate } = await import(
+        '../utils/teammateMailbox.js'
+      )
+      const { SESSION_INBOX_TEAM, sessionAddress } = await import(
+        '../utils/sessionPeers.js'
+      )
+      const keys = new Set(messages.map(crossSessionMessageKey))
+      await markMessagesAsReadByPredicate(
+        sessionAddress(process.pid),
+        (m) => keys.has(crossSessionMessageKey(m)),
+        SESSION_INBOX_TEAM,
+      )
+    },
+    isBusy: () => busy,
+    deliver: async (from, text) => {
+      // 先广播给已连上的 GUI 客户端 —— 这条消息**不是**用户在界面上打的，
+      // 前端不会自己加，不推的话要重新载入会话才看得见。
+      // 形状与 transcript 里的一致（formatCrossSessionMessage），
+      // 这样实时渲染和重载后的渲染走同一套解析。
+      broadcastToAll({
+        type: 'cross_session_message',
+        from,
+        text,
+        content: formatCrossSessionMessage(from, text),
+        timestamp: new Date().toISOString(),
+      })
+      await handleUserPrompt(formatCrossSessionMessage(from, text))
+    },
+    // 信箱里混着三种东西，语义完全不同，不能一律当用户消息注入：
+    //   · 普通文本        → 注入成一回合（跨会话对话）
+    //   · permission_request  → 转发给前端弹审批（我是"有界面的那一方"）
+    //   · permission_response → 我在等的结果（我是"无界面的请求方"）
+    handleStructured: (m) => {
+      const structured = parseStructuredMessage(m.text)
+      if (structured?.type === 'permission_response') {
+        const allow = structured.subtype === 'success'
+        const delivered = deliverMailboxPermission(
+          structured.request_id,
+          allow,
+          structured.updated_input as Record<string, unknown> | undefined,
+        )
+        logForDebugging(
+          `[ide-mode] 收到审批结果 ${structured.request_id} allow=${allow} ` +
+            `(${delivered ? '已送达等待方' : '无人等待，忽略'})`,
+        )
+        return true
       }
-      await markMessagesAsRead(me, SESSION_INBOX_TEAM)
-      await drainCrossSessionQueue()
-    } catch (e) {
-      logForDebugging(`[ide-mode] 跨会话收件轮询失败: ${e}`)
-    }
-  }
+      if (structured?.type === 'permission_request') {
+        forwardPermissionRequestToGui(structured, m.from)
+        return true
+      }
+      return false
+    },
+    log: (msg) => logForDebugging(msg),
+  })
+  crossSessionInbox = inbox
 
-  const drainCrossSessionQueue = async (): Promise<void> => {
-    if (busy || crossSessionQueue.length === 0) return
-    const next = crossSessionQueue.shift()!
-    // 先广播给已连上的 GUI 客户端 —— 这条消息**不是**用户在界面上打的，
-    // 前端不会自己加，不推的话要重新载入会话才看得见。
-    // 形状与 transcript 里的一致（formatCrossSessionMessage），
-    // 这样实时渲染和重载后的渲染走同一套解析。
-    broadcastToAll({
-      type: 'cross_session_message',
-      from: next.from,
-      text: next.text,
-      content: formatCrossSessionMessage(next.from, next.text),
-      timestamp: new Date().toISOString(),
-    })
-    await handleUserPrompt(formatCrossSessionMessage(next.from, next.text))
-  }
-
-  setInterval(() => void tick(), CROSS_SESSION_POLL_MS)
+  setInterval(() => void inbox.poll(), CROSS_SESSION_POLL_MS)
   logForDebugging('[ide-mode] 跨会话收件轮询已启动')
+}
+
+/**
+ * 回合结束（busy → false）时调用：不等下一个轮询刻度，立刻排空积压的
+ * 跨会话消息。不调也不会丢（轮询每秒都会尝试排空），只是最多慢 1 秒。
+ */
+function kickCrossSessionDrain(): void {
+  if (crossSessionInbox) void crossSessionInbox.drain()
 }
 
 /**
@@ -1629,6 +1638,7 @@ async function handleCompact(ws: WebSocket): Promise<void> {
       busy = false
       currentAbortController = null
       broadcastToAll({ type: 'status', status: 'ready', busy: false })
+      kickCrossSessionDrain()
       return
     }
 
@@ -1725,6 +1735,7 @@ async function handleCompact(ws: WebSocket): Promise<void> {
   } finally {
     busy = false
     currentAbortController = null
+    kickCrossSessionDrain()
   }
 }
 
@@ -2600,6 +2611,7 @@ async function runPromptCommand(promptContent: ContentBlockParam[]): Promise<voi
     currentEngine = null
     currentAbortController = null
     busy = false
+    kickCrossSessionDrain()
   }
 }
 
@@ -2697,6 +2709,7 @@ async function handleUserPrompt(userContent: string | ContentBlockParam[], ws?: 
     busy = false
     currentAbortController = null
     currentEngine = null
+    kickCrossSessionDrain()
   }
 }
 
