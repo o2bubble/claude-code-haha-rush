@@ -15,16 +15,26 @@ import {
 } from './UI.js'
 import {
   applyPromptToMarkdown,
+  continuationNote,
   type FetchedContent,
   getURLMarkdownContent,
   isPreapprovedUrl,
-  MAX_MARKDOWN_LENGTH,
+  nothingLeftToReadMessage,
+  prepareMarkdownChunk,
 } from './utils.js'
 
 const inputSchema = lazySchema(() =>
   z.strictObject({
     url: z.string().url().describe('The URL to fetch content from'),
     prompt: z.string().describe('The prompt to run on the fetched content'),
+    offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Character position in the page text to start reading from. Use it to read on through a page too long for one call, with the value the previous result gave.',
+      ),
   }),
 )
 type InputSchema = ReturnType<typeof inputSchema>
@@ -200,16 +210,25 @@ ${DESCRIPTION}`
         errorCode: 1,
       }
     }
+    if (input.offset !== undefined && (!Number.isInteger(input.offset) || input.offset < 0)) {
+      return {
+        result: false,
+        message: `Error: offset must be a non-negative integer, got ${input.offset}.`,
+        meta: { reason: 'invalid_offset' },
+        errorCode: 1,
+      }
+    }
     return { result: true }
   },
   renderToolUseMessage,
   renderToolUseProgressMessage,
   renderToolResultMessage,
   async call(
-    { url, prompt },
+    { url, prompt, offset },
     { abortController, options: { isNonInteractiveSession } },
   ) {
     const start = Date.now()
+    const requestedOffset = offset ?? 0
 
     const response = await getURLMarkdownContent(url, abortController)
 
@@ -224,6 +243,10 @@ ${DESCRIPTION}`
               ? 'Temporary Redirect'
               : 'Found'
 
+      // Carry the offset through so a paged read survives a redirect to a new host.
+      const offsetLine =
+        requestedOffset > 0 ? `\n- offset: ${requestedOffset}` : ''
+
       const message = `REDIRECT DETECTED: The URL redirects to a different host.
 
 Original URL: ${response.originalUrl}
@@ -232,7 +255,7 @@ Status: ${response.statusCode} ${statusText}
 
 To complete your request, I need to fetch content from the redirected URL. Please use WebFetch again with these parameters:
 - url: "${response.redirectUrl}"
-- prompt: "${prompt}"`
+- prompt: "${prompt}"${offsetLine}`
 
       const output: Output = {
         bytes: Buffer.byteLength(message),
@@ -261,12 +284,17 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
     const isPreapproved = isPreapprovedUrl(url)
 
     let result: string
-    if (
-      isPreapproved &&
-      contentType.includes('text/markdown') &&
-      content.length < MAX_MARKDOWN_LENGTH
-    ) {
-      result = content
+    if (isPreapproved && contentType.includes('text/markdown')) {
+      // Preapproved markdown skips the secondary model, but still honours the
+      // offset window so long pages can be read in chunks.
+      const chunk = prepareMarkdownChunk(content, requestedOffset)
+      if (!chunk.hasContent) {
+        result = nothingLeftToReadMessage(requestedOffset)
+      } else if (chunk.truncated && chunk.nextOffset !== null) {
+        result = chunk.content + continuationNote(chunk.nextOffset)
+      } else {
+        result = chunk.content
+      }
     } else {
       result = await applyPromptToMarkdown(
         prompt,
@@ -274,6 +302,7 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
         abortController.signal,
         isNonInteractiveSession,
         isPreapproved,
+        requestedOffset,
       )
     }
 

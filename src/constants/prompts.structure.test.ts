@@ -77,9 +77,23 @@ describe('system prompt 结构', () => {
       'Reference code as `file_path:line_number`',
       'Only use emojis if the user explicitly requests',
       'Do not use a colon before tool calls',
+      // 官方 2.1.353 新增/扩写的段落
+      '## Corrections',
+      'Avoid unnecessary or excessive self-correction',
+      '## Delivering work',
+      'The requested scope is the deliverable',
+      'Match the scope of your actions to what was actually requested',
+      'measure twice, cut once',
     ]
     for (const anchor of anchors) {
       expect(harness).toContain(anchor)
     }
+  })
+
+  it('intro 含 2.1.353 的游戏/版权角色规则', () => {
+    const intro = parts[0] ?? ''
+    expect(intro).toContain('Do build original games')
+    expect(intro).toContain("Don't build a recreation of a specific existing game")
+    expect(intro).toContain('draw an original character instead')
   })
 })

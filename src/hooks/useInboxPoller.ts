@@ -16,7 +16,7 @@ import { isInProcessTeammateTask } from '../tasks/InProcessTeammateTask/types.js
 import { getAllBaseTools } from '../tools.js'
 import type { PermissionUpdate } from '../types/permissions.js'
 import { logForDebugging } from '../utils/debug.js'
-import { SESSION_INBOX_TEAM, sessionAddress } from '../utils/sessionPeers.js'
+import { SESSION_INBOX_TEAM, pollIdleSubscriptions, sessionAddress } from '../utils/sessionPeers.js'
 import {
   findInProcessTeammateTaskId,
   handlePlanApprovalResponse,
@@ -146,6 +146,10 @@ export function useInboxPoller({
     const currentAppState = store.getState()
     const agentName = getAgentNameToPoll(currentAppState)
     if (!agentName) return
+
+    // notify_when_idle: 看自己订阅的目标会话是否已空闲/退出（一次性）。
+    // 通知会写进自己的会话信箱，下一轮 poll 会当未读消息收上来。
+    void pollIdleSubscriptions().catch(() => {})
 
     const unread = await readUnreadMessages(
       agentName,

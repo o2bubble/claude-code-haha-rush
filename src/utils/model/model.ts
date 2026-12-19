@@ -137,6 +137,14 @@ export function getDefaultHaikuModel(): ModelName {
   return getModelStrings().haiku45
 }
 
+// @[MODEL LAUNCH]: Update the default Fable model (3P providers may lag so keep defaults unchanged).
+export function getDefaultFableModel(): ModelName {
+  if (process.env.ANTHROPIC_DEFAULT_FABLE_MODEL) {
+    return process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
+  }
+  return getModelStrings().fable51
+}
+
 /**
  * Get the model to use for runtime, depending on the runtime context.
  * @param params Subset of the runtime context to determine the model to use.
@@ -241,6 +249,15 @@ export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
   }
   if (name.includes('claude-haiku-4-5')) {
     return 'claude-haiku-4-5'
+  }
+  if (name.includes('claude-fable-5-2')) {
+    return 'claude-fable-5-2'
+  }
+  if (name.includes('claude-fable-5-1')) {
+    return 'claude-fable-5-1'
+  }
+  if (name.includes('claude-fable-5')) {
+    return 'claude-fable-5'
   }
   // Claude 3.x models use a different naming scheme (claude-3-{family})
   if (name.includes('claude-3-7-sonnet')) {
@@ -378,6 +395,10 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
       return 'Haiku 4.5'
     case getModelStrings().haiku35:
       return 'Haiku 3.5'
+    case getModelStrings().fable51 + '[1m]':
+      return 'Fable 5.1 (1M context)'
+    case getModelStrings().fable51:
+      return 'Fable 5.1'
     default:
       return null
   }
@@ -463,6 +484,8 @@ export function parseUserSpecifiedModel(
         return getDefaultHaikuModel() + (has1mTag ? '[1m]' : '')
       case 'opus':
         return getDefaultOpusModel() + (has1mTag ? '[1m]' : '')
+      case 'fable':
+        return getDefaultFableModel() + (has1mTag ? '[1m]' : '')
       case 'best':
         return getBestModel()
       default:
@@ -608,6 +631,15 @@ export function getMarketingNameForModel(modelId: string): string | undefined {
   }
   if (canonical.includes('claude-3-5-haiku')) {
     return 'Claude 3.5 Haiku'
+  }
+  if (canonical.includes('claude-fable-5-2')) {
+    return has1m ? 'Fable 5.2 (with 1M context)' : 'Fable 5.2'
+  }
+  if (canonical.includes('claude-fable-5-1')) {
+    return has1m ? 'Fable 5.1 (with 1M context)' : 'Fable 5.1'
+  }
+  if (canonical.includes('claude-fable-5')) {
+    return has1m ? 'Fable 5 (with 1M context)' : 'Fable 5'
   }
 
   return undefined

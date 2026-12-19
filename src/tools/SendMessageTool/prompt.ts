@@ -36,6 +36,17 @@ Send a message to another agent.
 
 Plain text you write is NOT visible to other sessions — cross-session messages must go through this tool. A message to \`session-<pid>\` is delivered within about a second (the receiver polls its inbox) and arrives as a user-role turn; the receiver can reply with \`to: "session-<your pid>"\`.
 
+## Waiting for another session to go idle (\`notify_when_idle\`)
+
+To hear when a session ON THIS MACHINE finishes what it is doing, pass \`notify_when_idle: true\` (from the main conversation only) — one-shot and opt-in: exactly one \`[Cross-session idle notice]\` arrives when it next goes idle (or exits). Only \`session-<pid>\` targets are supported; subagents/teammates and other address types are rejected.
+
+\`\`\`json
+{"to": "session-1234", "message": "run the migration, then tell me", "summary": "run migration", "notify_when_idle": true}
+{"to": "session-1234", "notify_when_idle": true}
+\`\`\`
+
+The first form sends the message as usual and subscribes in the same call. Omit \`message\` for a pure subscription — you are told once when the target is idle; the notice arrives as a message on your own inbox. A subscription replaces any earlier one for the same target and fires once, then is consumed.
+
 Your plain text output is NOT visible to other agents — to communicate, you MUST call this tool. Messages from teammates are delivered automatically; you don't check an inbox. Refer to teammates by name, never by UUID. When relaying, don't quote the original — it's already rendered to the user.${udsSection}
 
 ## Protocol responses (legacy)

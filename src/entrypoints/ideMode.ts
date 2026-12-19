@@ -628,6 +628,8 @@ async function respondToForwardedPermission(
 function startCrossSessionInboxPoll(): void {
   if (crossSessionPollerStarted) return
   crossSessionPollerStarted = true
+  // 即便从没空闲过，也要开始看 idle 订阅（目标可能是别人）。
+  void pollIdleSubscriptionsOnce()
 
   // 状态机（轮询/排队/排空的正确性）在 crossSessionInbox.ts 里，有单测。
   // 这里只把真实依赖接上。
@@ -745,6 +747,23 @@ function reportSessionActivity(status: string | null | undefined): void {
     .catch(() => {
       // 写失败不影响会话本身（PID 文件是 best-effort 的旁路信息）
     })
+  // 本条会话刚变空闲/开始忙 → 顺手看一眼自己有没有给自己的 idle 订阅要触发
+  // （`SendMessage({notify_when_idle: true})` 写在发起方自己的订阅表里）。
+  if (mapped === 'idle') void pollIdleSubscriptionsOnce()
+}
+
+let idleWatchPollerStarted = false
+
+/** notify_when_idle 一次性订阅轮询：每秒看一次目标会话是否已空闲/退出。 */
+function pollIdleSubscriptionsOnce(): Promise<void> {
+  if (!idleWatchPollerStarted) {
+    idleWatchPollerStarted = true
+    setInterval(() => void pollIdleSubscriptionsOnce(), CROSS_SESSION_POLL_MS)
+  }
+  return import('../utils/sessionPeers.js')
+    .then(m => m.pollIdleSubscriptions())
+    .then(() => {})
+    .catch(() => {})
 }
 
 function broadcastToAllExcept(msg: StdoutMessage, exclude: WebSocket): void {
