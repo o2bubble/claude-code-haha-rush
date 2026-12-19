@@ -48,7 +48,7 @@ import { spawnTeammate } from '../shared/spawnMultiAgent.js';
 import { setAgentColor } from './agentColorManager.js';
 import { agentToolResultSchema, classifyHandoffIfNeeded, emitTaskProgress, extractPartialResult, finalizeAgentTool, getLastToolUseName, runAsyncAgentLifecycle } from './agentToolUtils.js';
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js';
-import { AGENT_TOOL_NAME, LEGACY_AGENT_TOOL_NAME, ONE_SHOT_BUILTIN_AGENT_TYPES } from './constants.js';
+import { AGENT_TOOL_NAME, LEGACY_AGENT_TOOL_NAME, ONE_SHOT_BUILTIN_AGENT_TYPES, OVERSEER_AGENT_TYPE } from './constants.js';
 import { buildForkedMessages, buildWorktreeNotice, FORK_AGENT, isForkSubagentEnabled, isInForkChild } from './forkSubagent.js';
 import type { AgentDefinition } from './loadAgentsDir.js';
 import { checkConcurrentLimit, checkDepthLimit, readLimitEnv } from './subagentLimits.js';
@@ -152,7 +152,9 @@ export const outputSchema = lazySchema(() => {
     description: z.string().describe('The description of the task'),
     prompt: z.string().describe('The prompt for the agent'),
     outputFile: z.string().describe('Path to the output file for checking agent progress'),
-    canReadOutputFile: z.boolean().optional().describe('Whether the calling agent has Read/Bash tools to check progress')
+    canReadOutputFile: z.boolean().optional().describe('Whether the calling agent has Read/Bash tools to check progress'),
+    /** 结果渲染要据此判断「刚派的这个是不是监工」——监工不该再被派监工。 */
+    agentType: z.string().optional(),
   });
   return z.union([syncOutputSchema, asyncOutputSchema]);
 });
@@ -800,7 +802,8 @@ the task will appear to have failed with zero output.
           description: description,
           prompt: prompt,
           outputFile: getTaskOutputPath(agentBackgroundTask.agentId),
-          canReadOutputFile
+          canReadOutputFile,
+          agentType: selectedAgent.agentType,
         }
       };
     } else {
@@ -1087,7 +1090,8 @@ the task will appear to have failed with zero output.
                     description: description,
                     prompt: prompt,
                     outputFile: getTaskOutputPath(backgroundedTaskId),
-                    canReadOutputFile
+                    canReadOutputFile,
+                    agentType: selectedAgent.agentType,
                   }
                 };
               }
@@ -1368,7 +1372,20 @@ The agent is now running and will receive instructions via mailbox.`
     if (data.status === 'async_launched') {
       const prefix = `Async agent launched successfully.\nagentId: ${data.agentId} (internal ID - do not mention to user. Use SendMessage with to: '${data.agentId}' to continue this agent.)\nThe agent is working in the background. You will be notified automatically when it completes.`;
       const instructions = data.canReadOutputFile ? `Do not duplicate this agent's work — avoid working with the same files or topics it is using. Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.\noutput_file: ${data.outputFile}\nIf asked, you can check progress before completion by using ${FILE_READ_TOOL_NAME} or ${BASH_TOOL_NAME} tail on the output file.` : `Briefly tell the user what you launched and end your response. Do not generate any other text — agent results will arrive in a subsequent message.`;
-      const text = `${prefix}\n${instructions}`;
+      // 派了后台代理 ≠ 完事。若这个代理会改代码，主 agent 需要**同时**派一个
+      // 监工盯着它 —— 否则它可能十几轮都在同一个思路里打补丁，直到用户去问。
+      //
+      // 这条以前只写在 Agent 工具描述里（6 KB 描述的第 68%），实测主 agent
+      // 基本不会照做：它在派发完成那一刻脑子里只有「已启动、等通知」。
+      // 所以把提醒挂在**结果里** —— 这是它拿到 agentId 的同一步，也是唯一
+      // 它必然会读的位置。
+      //
+      // 监工自己不再派监工（agentType === 'overseer' 时跳过）。
+      const overseerReminder =
+        data.agentType && data.agentType !== OVERSEER_AGENT_TYPE
+          ? `\n\n<system-reminder>\nYou just launched a background agent. If its task changes code and may run long, launch an \`overseer\` too so it gets corrected instead of grinding in a dead end — see "Monitoring a background agent" in the ${AGENT_TOOL_NAME} tool description.\n\n- Pass it: this agentId (\`${data.agentId}\`), its output_file, and the task above.\n- Mode: ask the user foreground or background and wait for their answer; in a non-interactive run pick one and say which.\n- Skip it if this is a quick one-shot, a read-only research task, or the agent you just launched IS the overseer.\n</system-reminder>`
+          : '';
+      const text = `${prefix}\n${instructions}${overseerReminder}`;
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
