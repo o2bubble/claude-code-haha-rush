@@ -22,6 +22,7 @@ import { parseAddress } from '../../utils/peerAddress.js'
 import { semanticBoolean } from '../../utils/semanticBoolean.js'
 import {
   pidFromSessionAddress,
+  reserveIdleSubscription,
   resolvePeerSession,
   SESSION_INBOX_TEAM,
   sessionAddress,
@@ -85,10 +86,21 @@ const inputSchema = lazySchema(() =>
       .describe(
         'A 5-10 word summary shown as a preview in the UI (required when message is a string)',
       ),
-    message: z.union([
-      z.string().describe('Plain text message content'),
-      StructuredMessage(),
-    ]),
+    message: z
+      .union([
+        z.string().describe('Plain text message content'),
+        StructuredMessage(),
+      ])
+      .optional()
+      .describe(
+        'Message content. May be omitted only when notify_when_idle is true (pure subscription: just be told when the target session goes idle).',
+      ),
+    notify_when_idle: z
+      .boolean()
+      .optional()
+      .describe(
+        'One-shot, opt-in: deliver a [Cross-session idle notice] to THIS session when the target session next goes idle or exits. Only for session-<pid> targets on this machine and only from the main conversation.',
+      ),
   }),
 )
 type InputSchema = ReturnType<typeof inputSchema>
@@ -523,6 +535,25 @@ async function handlePlanRejection(
   }
 }
 
+/**
+ * `notify_when_idle` 的前置校验（target 范围 + 调用方身份）。
+ * 返回 null 表示通过；返回字符串即拒绝原因。
+ */
+export function validateNotifyWhenIdle(
+  input: { to: string; notify_when_idle?: boolean },
+  context: { agentId?: unknown },
+): string | null {
+  if (input.notify_when_idle !== true) return null
+  // ToolUseContext.agentId 只对 subagent 设置（Tool.ts），+ 进程级 teammate 身份
+  if (context.agentId != null || isTeammate() || getAgentId() !== undefined) {
+    return 'notify_when_idle is only available from the main conversation of this session (not from a subagent or teammate)'
+  }
+  if (pidFromSessionAddress(input.to) === null) {
+    return `notify_when_idle is only supported for same-machine session-<pid> targets (got "${input.to}")`
+  }
+  return null
+}
+
 export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
   buildTool({
     name: SEND_MESSAGE_TOOL_NAME,
@@ -547,12 +578,18 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
     },
 
     isReadOnly(input) {
+      if (input.notify_when_idle === true) return true
       return typeof input.message === 'string'
     },
 
     backfillObservableInput(input) {
       if ('type' in input) return
       if (typeof input.to !== 'string') return
+      if (input.message === undefined) {
+        input.type = 'notify_when_idle'
+        input.recipient = input.to
+        return
+      }
 
       if (input.to === '*') {
         input.type = 'broadcast'
@@ -579,6 +616,9 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
     },
 
     toAutoClassifierInput(input) {
+      if (input.message === undefined) {
+        return `notify_when_idle on ${input.to}`
+      }
       if (typeof input.message === 'string') {
         return `to ${input.to}: ${input.message}`
       }
@@ -611,7 +651,13 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
       return { behavior: 'allow' as const, updatedInput: input }
     },
 
-    async validateInput(input, _context) {
+    async validateInput(input, context) {
+      if (input.notify_when_idle !== undefined) {
+        const verdict = validateNotifyWhenIdle(input, context)
+        if (verdict !== null) {
+          return { result: false, message: verdict, errorCode: 9 }
+        }
+      }
       if (input.to.trim().length === 0) {
         return {
           result: false,
@@ -638,11 +684,19 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
           errorCode: 9,
         }
       }
+      if (input.notify_when_idle !== true && input.message === undefined) {
+        return {
+          result: false,
+          message:
+            'message is required unless notify_when_idle is true (pure subscription)',
+          errorCode: 9,
+        }
+      }
       if (feature('UDS_INBOX') && parseAddress(input.to).scheme === 'bridge') {
         // Structured-message rejection first — it's the permanent constraint.
         // Showing "not connected" first would make the user reconnect only to
         // hit this error on retry.
-        if (typeof input.message !== 'string') {
+        if (input.message !== undefined && typeof input.message !== 'string') {
           return {
             result: false,
             message:
@@ -667,7 +721,7 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
       if (
         feature('UDS_INBOX') &&
         parseAddress(input.to).scheme === 'uds' &&
-        typeof input.message === 'string'
+        (typeof input.message === 'string' || input.message === undefined)
       ) {
         // UDS cross-session send: summary isn't rendered (UI.tsx returns null
         // for string messages), so don't require it. Structured messages fall
@@ -682,6 +736,11 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
             errorCode: 9,
           }
         }
+        return { result: true }
+      }
+      // message omitted → only valid for notify_when_idle pure subscription
+      // (validateNotifyWhenIdle already ensured session-<pid> target).
+      if (input.message === undefined) {
         return { result: true }
       }
 
@@ -754,33 +813,60 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
       // 地址形如 `session-<pid>`。目标会话的 useInboxPoller 每秒读一次自己的
       // 信箱，收到就注入成新回合 —— 所以我们这里只管把消息写进它的 inbox。
       // 复用 teammateMailbox 的写锁，避免并发写坏 JSON。
-      if (typeof input.message === 'string' && pidFromSessionAddress(input.to) !== null) {
+      if (
+        (typeof input.message === 'string' || input.message === undefined) &&
+        pidFromSessionAddress(input.to) !== null
+      ) {
         const resolved = await resolvePeerSession(input.to)
         if ('error' in resolved) {
           return { data: { success: false, message: resolved.error } }
         }
         const target = resolved.session
+        const watch = input.notify_when_idle === true
+        const text = input.message
         /* eslint-disable @typescript-eslint/no-require-imports */
         const { writeToMailbox } =
           require('../../utils/teammateMailbox.js') as typeof import('../../utils/teammateMailbox.js')
         /* eslint-enable @typescript-eslint/no-require-imports */
+        const where = (target.cwd ?? '').replace(/\\/g, '/').split('/').filter(Boolean).pop()
         try {
-          await writeToMailbox(
-            target.address,
-            {
-              from: sessionAddress(process.pid),
-              text: input.message,
-              timestamp: new Date().toISOString(),
-              ...(input.summary ? { summary: input.summary } : {}),
-            },
-            SESSION_INBOX_TEAM,
-          )
-          const preview = input.summary || truncate(input.message, 50)
-          const where = (target.cwd ?? '').replace(/\\/g, '/').split('/').filter(Boolean).pop()
+          if (text !== undefined) {
+            await writeToMailbox(
+              target.address,
+              {
+                from: sessionAddress(process.pid),
+                text,
+                timestamp: new Date().toISOString(),
+                ...(input.summary ? { summary: input.summary } : {}),
+              },
+              SESSION_INBOX_TEAM,
+            )
+          }
+          let notice = ''
+          if (watch) {
+            const sub = await reserveIdleSubscription({
+              requester: sessionAddress(process.pid),
+              target: target.pid,
+              targetSessionId: target.sessionId,
+              createdAt: Date.now(),
+            })
+            notice = sub.alreadySubscribed
+              ? ` Already subscribed — will be notified when ${target.address} next goes idle.`
+              : ` You will be notified once when ${target.address} goes idle or exits.`
+          }
+          if (text === undefined) {
+            return {
+              data: {
+                success: true,
+                message: `Subscribed to ${target.address}${where ? ` (${where})` : ''}.${notice}`,
+              },
+            }
+          }
+          const preview = input.summary || truncate(text, 50)
           return {
             data: {
               success: true,
-              message: `“${preview}” → ${target.address}${where ? ` (${where})` : ''}`,
+              message: `“${preview}” → ${target.address}${where ? ` (${where})` : ''}${notice}`,
             },
           }
         } catch (e) {
@@ -790,6 +876,16 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
               message: `Failed to send to ${input.to}: ${errorMessage(e)}`,
             },
           }
+        }
+      }
+
+      if (input.message === undefined) {
+        return {
+          data: {
+            success: false,
+            message:
+              'notify_when_idle requires a same-machine session-<pid> target',
+          },
         }
       }
 

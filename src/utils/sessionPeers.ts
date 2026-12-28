@@ -21,13 +21,14 @@
  * 也接受裸 pid 与 sessionId 前缀，见 `resolvePeerSession`。
  */
 
-import { readdir, readFile, stat, unlink } from 'fs/promises'
+import { randomUUID } from 'crypto'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { getSessionId } from '../bootstrap/state.js'
 import { logForDebugging } from './debug.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { isProcessRunning } from './genericProcessUtils.js'
-import { jsonParse } from './slowOperations.js'
+import { jsonParse, jsonStringify } from './slowOperations.js'
 
 /** `~/.claude/sessions/` 下 `<pid>.json` 的结构（写入方见 concurrentSessions.ts）。 */
 export type SessionRecord = {
@@ -267,3 +268,240 @@ export function describePeer(p: PeerSession): string {
   const age = p.ageMs < 60_000 ? `${Math.round(p.ageMs / 1000)}s前` : `${Math.round(p.ageMs / 60_000)}m前`
   return `${p.address}  ${status}  ${dir}${doing ? `  (${doing})` : ''}  ${age}`
 }
+
+// ── notify_when_idle：一次性订阅「目标会话何时空闲」 ──
+//
+// `SendMessage({to: "session-<pid>", notify_when_idle: true})` 在发起方的
+// 信箱里（`~/.claude/teams/_sessions/inbox-watch/<自己的 pid>.json`）记一条订阅：
+//   { requester: "session-<me>", target: <pid>, targetSessionId?, createdAt }
+// 发起方每秒轮询自己的订阅表（`pollIdleSubscriptions`），目标会话一旦
+// `status === 'idle'`（或它已经从 sessions/ 消失 = 退出），就写一条
+// `[Cross-session idle notice]` 进发起方自己的会话信箱，然后删掉那条订阅。
+//
+// 订阅按「发起方 pid」分文件，所以每个进程只需要读写自己的文件，互不抢锁；
+// 进程退出后文件由 `startHeartbeat`/下次 `reserveIdleSubscription` 顺手清理。
+// 判定逻辑（纯函数）单独导出，便于单测。
+
+import { writeToMailbox } from './teammateMailbox.js'
+
+export type IdleSubscription = {
+  /** 发起方地址（`session-<pid>`）—— 通知写回它的会话信箱。 */
+  requester: string
+  /** 目标会话 pid。 */
+  target: number
+  /** 订阅时目标的 sessionId（目标重启换了 sessionId 视为「它已退出」）。 */
+  targetSessionId?: string
+  /** 订阅时的 `updatedAt`/mtime 毫秒值 —— 用来判定「退出」（记录不再刷新）。 */
+  createdAt: number
+}
+
+export type IdleWatchSnapshot = {
+  pid: number
+  status?: string
+  sessionId?: string
+  /** 该会话是否还在 sessions/ 里（没被判定为陈旧/已死）。 */
+  alive: boolean
+}
+
+/** 订阅表目录：`~/.claude/teams/_sessions/inbox-watch/`。 */
+function getIdleWatchDir(): string {
+  return join(getClaudeConfigHomeDir(), 'teams', SESSION_INBOX_TEAM, 'inbox-watch')
+}
+
+function getIdleWatchFile(ownerPid: number): string {
+  return join(getIdleWatchDir(), `session-${ownerPid}.json`)
+}
+
+/** 读某个会话的订阅表（不存在/损坏 → 空数组）。 */
+export async function readIdleSubscriptions(
+  ownerPid: number,
+): Promise<IdleSubscription[]> {
+  try {
+    const arr = jsonParse(await readFile(getIdleWatchFile(ownerPid), 'utf8'))
+    return Array.isArray(arr) ? (arr as IdleSubscription[]) : []
+  } catch {
+    return []
+  }
+}
+
+/** 原子写某个会话的订阅表（tmp + rename，同目录保证同盘）。 */
+export async function writeIdleSubscriptions(
+  ownerPid: number,
+  subs: IdleSubscription[],
+): Promise<void> {
+  const dir = getIdleWatchDir()
+  await mkdir(dir, { recursive: true })
+  const file = getIdleWatchFile(ownerPid)
+  const tmp = `${file}.${randomUUID()}.tmp`
+  await writeFile(tmp, jsonStringify(subs), 'utf8')
+  await rename(tmp, file)
+}
+
+/**
+ * 记录一条一次性订阅（发起方 = 自己的 pid）。
+ *
+ * 同一目标只保留**一条**：重复订阅（比如带消息的 notify_when_idle 重试）
+ * 不该产生两次通知 —— 语义是「下次空闲时告诉我」。
+ */
+export async function reserveIdleSubscription(
+  sub: IdleSubscription,
+  ownerPid: number = process.pid,
+): Promise<{ subscribed: boolean; alreadySubscribed: boolean }> {
+  const subs = await readIdleSubscriptions(ownerPid)
+  if (subs.some(s => s.target === sub.target)) {
+    return { subscribed: false, alreadySubscribed: true }
+  }
+  subs.push(sub)
+  await writeIdleSubscriptions(ownerPid, subs)
+  return { subscribed: true, alreadySubscribed: false }
+}
+
+/**
+ * **纯函数**：根据订阅 + 目标会话快照，算出哪些订阅该触发通知了。
+ *
+ * 规则：
+ *   - 目标仍是 `busy` / `waiting`（且 alive）→ 等；
+ *   - 目标 `status === 'idle'`（或没有 status 但记录还在、进程活着）→ 等？
+ *     **不**：没有 status 说明对方是不写状态的旧版本/官方会话，永远等不到
+ *     「变 idle」，所以只有「曾经看过它忙」才有意义 —— 但订阅时不知道它
+ *     当时忙不忙。这里采用与官方一致的简单规则：只要当前是 idle 就触发
+ *     （订阅发生在发送那一刻，发起方刚和它交互过；若此刻它本来就 idle，
+ *     通知马上到，等价于「它已经闲了」）。
+ *   - 目标不在 `sessions` 里（已退出 / 记录被清掉）→ 触发（「or exits」）；
+ *   - 目标 pid 还在但 sessionId 变了 → 说明 pid 被复用 / 会话换了，视为退出。
+ */
+export function collectIdleNotifications(
+  subs: IdleSubscription[],
+  sessions: IdleWatchSnapshot[],
+): { due: IdleSubscription[]; waiting: IdleSubscription[] } {
+  const byPid = new Map<number, IdleWatchSnapshot>()
+  for (const s of sessions) byPid.set(s.pid, s)
+
+  const due: IdleSubscription[] = []
+  const waiting: IdleSubscription[] = []
+  for (const sub of subs) {
+    const snap = byPid.get(sub.target)
+    if (!snap || !snap.alive) {
+      due.push(sub)
+      continue
+    }
+    if (
+      sub.targetSessionId &&
+      snap.sessionId &&
+      snap.sessionId !== sub.targetSessionId
+    ) {
+      due.push(sub)
+      continue
+    }
+    if (snap.status === 'idle') {
+      due.push(sub)
+      continue
+    }
+    waiting.push(sub)
+  }
+  return { due, waiting }
+}
+
+/** 一次性通知的正文（官方措辞）。 */
+export function formatIdleNotice(sub: IdleSubscription, how: 'idle' | 'exited'): string {
+  const target = `session-${sub.target}`
+  return how === 'exited'
+    ? `[Cross-session idle notice] ${target} has exited (it is no longer running on this machine).`
+    : `[Cross-session idle notice] ${target} is now idle and available for new work.`
+}
+
+export type IdlePollDeps = {
+  /** 读所有会话快照（默认：sessions/ 目录 + 进程存活判定，不删文件）。 */
+  readSessions?: () => Promise<IdleWatchSnapshot[]>
+  /** 写通知到发起方自己的会话信箱（默认：writeToMailbox 到 _sessions）。 */
+  deliverNotice?: (sub: IdleSubscription, text: string) => Promise<void>
+  /** 写回剩余订阅（默认：writeIdleSubscriptions）。 */
+  writeSubs?: (subs: IdleSubscription[]) => Promise<void>
+  ownerPid?: number
+  log?: (msg: string) => void
+}
+
+/**
+ * 轮询一次：读自己的订阅表 → 读会话快照 → 对 due 的订阅投递通知并移除。
+ * 可频繁调用（重复调用时已投递的订阅已被删掉，不会重复通知）。
+ */
+export async function pollIdleSubscriptions(
+  deps: IdlePollDeps = {},
+): Promise<{ notified: number; waiting: number }> {
+  const ownerPid = deps.ownerPid ?? process.pid
+  const log = deps.log ?? logForDebugging
+  const subs = await readIdleSubscriptions(ownerPid)
+  if (subs.length === 0) return { notified: 0, waiting: 0 }
+
+  const sessions = await (deps.readSessions ?? readSessionsForWatch)()
+  const { due, waiting } = collectIdleNotifications(subs, sessions)
+  if (due.length === 0) return { notified: 0, waiting: waiting.length }
+
+  const deliver =
+    deps.deliverNotice ??
+    (async (sub: IdleSubscription, text: string) => {
+      await writeToMailbox(
+        sessionAddress(ownerPid),
+        {
+          from: `idle-watch`,
+          text,
+          timestamp: new Date().toISOString(),
+        },
+        SESSION_INBOX_TEAM,
+      )
+    })
+
+  const stillDue: IdleSubscription[] = []
+  let notified = 0
+  for (const sub of due) {
+    const snap = sessions.find(s => s.pid === sub.target)
+    const how: 'idle' | 'exited' =
+      snap && snap.alive && snap.status === 'idle' ? 'idle' : 'exited'
+    try {
+      await deliver(sub, formatIdleNotice(sub, how))
+      notified++
+      log(`[idle-watch] 已通知 ${sub.requester}：${sub.target} ${how}`)
+    } catch (e) {
+      // 投递失败 → 留着下次再试，通知不丢
+      stillDue.push(sub)
+      log(
+        `[idle-watch] 通知投递失败，保留订阅: ${e instanceof Error ? e.message : String(e)}`,
+      )
+    }
+  }
+  await (deps.writeSubs ?? ((s: IdleSubscription[]) => writeIdleSubscriptions(ownerPid, s)))([
+    ...stillDue,
+    ...waiting,
+  ])
+  return { notified, waiting: waiting.length + stillDue.length }
+}
+
+/** 默认快照：只读不删 —— 别的会话的陈旧记录由 `listPeerSessions` 负责清理。 */
+async function readSessionsForWatch(): Promise<IdleWatchSnapshot[]> {
+  const dir = getSessionsDir()
+  let files: string[]
+  try {
+    files = await readdir(dir)
+  } catch {
+    return []
+  }
+  const out: IdleWatchSnapshot[] = []
+  for (const file of files) {
+    if (!/^\d+\.json$/.test(file)) continue
+    const pid = parseInt(file.slice(0, -5), 10)
+    try {
+      const rec = jsonParse(await readFile(join(dir, file), 'utf8')) as SessionRecord
+      if (rec.pid !== pid) continue
+      out.push({
+        pid,
+        status: rec.status,
+        sessionId: rec.sessionId,
+        alive: isProcessRunning(pid),
+      })
+    } catch {
+      // 读不出来 → 当作不存在（会触发退出通知，宁可早一点也别让发起方干等）
+    }
+  }
+  return out
+}
+

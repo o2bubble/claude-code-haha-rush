@@ -12,6 +12,13 @@ const FindingSchema = z.object({
     .optional()
     .describe('1-indexed line the finding anchors to'),
   summary: z.string().describe('One-sentence statement of the defect'),
+  short_summary: z
+    .string()
+    .max(60)
+    .optional()
+    .describe(
+      'Compressed label for compact UI (≤60 chars): the claim alone, no rationale or consequence clause',
+    ),
   failure_scenario: z
     .string()
     .describe('Concrete inputs/state → wrong output/crash'),
@@ -21,6 +28,18 @@ const FindingSchema = z.object({
     .optional()
     .describe(
       'Short kebab-case slug of the finding type, e.g. "correctness", "simplification", "efficiency", "test-coverage"',
+    ),
+  severity: z
+    .enum(['important', 'pre_existing', 'nit'])
+    .optional()
+    .describe(
+      'Set when the review instructions ask for it. important: a bug the change adds or makes worse; pre_existing: a bug that was there before the change; nit: a minor issue',
+    ),
+  branch: z
+    .string()
+    .optional()
+    .describe(
+      'Branch the finding belongs to (when reviewing a stack of branches). Set when the review instructions ask for it',
     ),
   verdict: z
     .enum(['CONFIRMED', 'PLAUSIBLE'])
@@ -108,7 +127,12 @@ export const ReportFindingsTool = buildTool({
     const { level, count, findings } = data as {
       level: string | null
       count: number
-      findings: Array<{ summary: string; file: string; line?: number }>
+      findings: Array<{
+        summary: string
+        file: string
+        line?: number
+        severity?: 'important' | 'pre_existing' | 'nit'
+      }>
     }
 
     const lines = [
@@ -119,7 +143,8 @@ export const ReportFindingsTool = buildTool({
 
     for (const f of findings) {
       const loc = f.file + (f.line ? `:${f.line}` : '')
-      lines.push(`  [${loc}] ${f.summary}`)
+      const prefix = f.severity ? `[${f.severity}] ` : ''
+      lines.push(`  ${prefix}[${loc}] ${f.summary}`)
     }
 
     return {

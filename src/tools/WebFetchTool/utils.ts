@@ -519,22 +519,79 @@ export async function getURLMarkdownContent(
   return entry
 }
 
+/**
+ * Result of preparing a page chunk for the secondary model.
+ *
+ * `content` is the slice that goes to the model; `nextOffset` is where a
+ * follow-up call should start to continue reading (null when the page is fully
+ * covered). Both are pure so they can be unit-tested without a network call.
+ */
+export type PreparedMarkdownChunk = {
+  /** False when `offset` is at or past the end — there is nothing to send. */
+  hasContent: boolean
+  /** Content handed to the model, already clamped to the window limit. */
+  content: string
+  /** Whether the page continues past this window. */
+  truncated: boolean
+  /** Offset to pass to the next call, or null when nothing remains. */
+  nextOffset: number | null
+}
+
+/**
+ * Slice `markdownContent` starting at `offset` and clamp to
+ * MAX_MARKDOWN_LENGTH. Pure helper — no I/O.
+ *
+ * Out-of-range `offset` is normalised: clamped to [0, length] so the caller
+ * never crashes and can report the "nothing left" case.
+ */
+export function prepareMarkdownChunk(
+  markdownContent: string,
+  offset = 0,
+): PreparedMarkdownChunk {
+  const start = Math.min(Math.max(offset, 0), markdownContent.length)
+  const remaining = markdownContent.length - start
+  if (remaining <= 0) {
+    return { hasContent: false, content: '', truncated: false, nextOffset: null }
+  }
+  const end = start + Math.min(remaining, MAX_MARKDOWN_LENGTH)
+  const content = markdownContent.slice(start, end)
+  const truncated = end < markdownContent.length
+  return {
+    hasContent: true,
+    content,
+    truncated,
+    nextOffset: truncated ? end : null,
+  }
+}
+
+/** Returned when `offset` is at or past the end — no model call is made. */
+export function nothingLeftToReadMessage(offset: number): string {
+  return `Nothing left to read from offset ${offset}.`
+}
+
+/** Appended to a truncated result so the caller can continue with `offset`. */
+export function continuationNote(nextOffset: number): string {
+  return `\n\n[Content truncated due to length. Continue reading with offset: ${nextOffset} to read on through the rest of the page.]`
+}
+
 export async function applyPromptToMarkdown(
   prompt: string,
   markdownContent: string,
   signal: AbortSignal,
   isNonInteractiveSession: boolean,
   isPreapprovedDomain: boolean,
+  offset = 0,
 ): Promise<string> {
-  // Truncate content to avoid "Prompt is too long" errors from the secondary model
-  const truncatedContent =
-    markdownContent.length > MAX_MARKDOWN_LENGTH
-      ? markdownContent.slice(0, MAX_MARKDOWN_LENGTH) +
-        '\n\n[Content truncated due to length...]'
-      : markdownContent
+  const chunk = prepareMarkdownChunk(markdownContent, offset)
+
+  // Offset beyond the content: return a plain message without calling the
+  // secondary model (nothing to summarize).
+  if (!chunk.hasContent) {
+    return nothingLeftToReadMessage(offset)
+  }
 
   const modelPrompt = makeSecondaryModelPrompt(
-    truncatedContent,
+    chunk.content,
     prompt,
     isPreapprovedDomain,
   )
@@ -558,11 +615,16 @@ export async function applyPromptToMarkdown(
   }
 
   const { content } = assistantMessage.message
+  let result = 'No response from model'
   if (content.length > 0) {
     const contentBlock = content[0]
     if ('text' in contentBlock!) {
-      return contentBlock.text
+      result = contentBlock.text
     }
   }
-  return 'No response from model'
+
+  if (chunk.truncated && chunk.nextOffset !== null) {
+    result += continuationNote(chunk.nextOffset)
+  }
+  return result
 }

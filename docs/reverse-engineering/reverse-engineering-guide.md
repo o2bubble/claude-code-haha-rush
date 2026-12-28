@@ -174,7 +174,8 @@ for s in strings:
 
 | 文件 | 用途 |
 |------|------|
-| `scripts/reverse-engineering/proxy_stream.py` | 代理抓包 + 转发（**唯一保留的工具**） |
+| `scripts/reverse-engineering/proxy_stream.py` | 代理抓包 + 转发 |
+| `scripts/reverse-engineering/extract-bun-standalone.ts` | **Bun 1.5.0 独立 exe 模块提取**（官方 2.1.353 的 162 个模块，含 151 个 `.zst` 文档解压）+ 单测 |
 | `docs/reverse-engineering/prompts/capture_*_prompt.txt` | 提取的 system prompt：**1 份主 agent（2.1.316）+ 6 份子 agent（2.1.211）**，见下表 |
 | `docs/reverse-engineering/sample_main_26tools.json` | 主 agent `-p` 模式请求样本（26 工具） |
 | `docs/reverse-engineering/sample_main_interactive_29tools.json` | 主 agent 交互模式请求样本（29 工具） |
@@ -185,6 +186,8 @@ for s in strings:
 | `docs/reverse-engineering/official-version-analysis.md` | 版本差异分析报告 |
 | `docs/reverse-engineering/gap-analysis-playbook.md` | **差异挖掘手册**：抓到数据之后怎么找出值得改的东西 |
 | `docs/reverse-engineering/fork-subagent.md` | fork 子代理的完整研究记录（含 DeepSeek 端点实测） |
+| `docs/reverse-engineering/bun-standalone-1.5.0.md` | Bun 1.5.0 独立 exe 布局（trailer / 52B 记录 / 指针基准）+ 提取结果 |
+| `docs/reverse-engineering/restore-on-new-machine.md` | **换机恢复**：REA MCP 重注册、Node 24.22.1、官方 exe 下载、提取步骤 |
 | `docs/reverse-engineering/reverse-engineering-guide.md` | 本文件 |
 
 #### 各 prompt 的来源版本
