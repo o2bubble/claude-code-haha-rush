@@ -158,7 +158,7 @@ REQUIRED = {
     "computer-use": {"plugin.json", "skill/SKILL.md", "skill/scripts/locate.py",
                      "server.cjs", "vendor/win32-x64/cua-windows/dsh-cua-windows.exe",
                      "vendor/win32-x64/cua-indicator/cua-indicator.exe",
-                     "vendor/cua-LICENSE.txt"},
+                     "cua-indicator.html", "vendor/cua-LICENSE.txt"},
     "gui-manual": {"plugin.json", "skill/SKILL.md"},
     "git-viewer": {"plugin.json"},
     # 这三个是恢复端的全部工具：少了 restore-tools 或 tar-writer，
