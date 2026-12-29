@@ -160,6 +160,9 @@ REQUIRED = {
                      "vendor/win32-x64/cua-indicator/cua-indicator.exe",
                      "cua-indicator.html", "vendor/cua-LICENSE.txt"},
     "gui-manual": {"plugin.json", "skill/SKILL.md"},
+    # launch.cjs 是 0.1.7 起的 MCP 启动器（~/.claude.json 的 command 指向它）——缺了则
+    # 「并发隔离模式」开关不生效（退化为纯持久 profile）
+    "playwright-mcp": {"plugin.json", "launch.cjs"},
     "git-viewer": {"plugin.json"},
     # 这三个是恢复端的全部工具：少了 restore-tools 或 tar-writer，
     # 用户拿到包却无法校验/解压（2026-11-07：包内曾打的是旧版 tar-writer，
