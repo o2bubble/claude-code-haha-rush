@@ -110,6 +110,9 @@ FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 # 构建产物在 `dist/` 且已入库 —— 打包时源码树纯属负担。
 DEV_ONLY_DIRS = {
     "dbx": {"ui"},
+    # computer-use 的轻量边框指示是 C# 源码 + build.sh（dotnet 运行时不需要，产物在
+    # vendor/win32-x64/cua-indicator/cua-indicator.exe）；源码进仓库不等于进用户包
+    "computer-use": {"native"},
 }
 
 # 明确列出的"开发用、不进包"文件（相对插件目录）。
@@ -154,6 +157,7 @@ REQUIRED = {
     # locate.py 是技能里的定位工具；缺了它 SKILL.md 那节就是指向空气
     "computer-use": {"plugin.json", "skill/SKILL.md", "skill/scripts/locate.py",
                      "server.cjs", "vendor/win32-x64/cua-windows/dsh-cua-windows.exe",
+                     "vendor/win32-x64/cua-indicator/cua-indicator.exe",
                      "vendor/cua-LICENSE.txt"},
     "gui-manual": {"plugin.json", "skill/SKILL.md"},
     "git-viewer": {"plugin.json"},
