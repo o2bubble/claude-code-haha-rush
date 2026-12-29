@@ -152,7 +152,9 @@ REQUIRED = {
                        "vendor/docx-preview.min.js", "vendor/jszip.min.js",
                        "vendor/pptx-renderer.es.js", "vendor/ooxml/core.js"},
     # locate.py 是技能里的定位工具；缺了它 SKILL.md 那节就是指向空气
-    "computer-use": {"plugin.json", "skill/SKILL.md", "skill/scripts/locate.py"},
+    "computer-use": {"plugin.json", "skill/SKILL.md", "skill/scripts/locate.py",
+                     "server.cjs", "vendor/win32-x64/cua-windows/dsh-cua-windows.exe",
+                     "vendor/cua-LICENSE.txt"},
     "gui-manual": {"plugin.json", "skill/SKILL.md"},
     "git-viewer": {"plugin.json"},
     # 这三个是恢复端的全部工具：少了 restore-tools 或 tar-writer，
