@@ -135,7 +135,8 @@ def main() -> int:
     # 发布是**不可逆的共享操作**（覆盖市场里的同名包，所有用户可见）。
     # 打错 host 就会把包推到别的地方，所以只允许已知的两端。
     # 白名单存 `host[:port]`，比较时两端都归一化（https 默认 443 / http 默认 80）
-    ALLOWED_HOSTS = {"192.168.186.96:8765", "release.17lumen.cloud", "123.56.66.84:8765"}
+    # 2026-12-29：cloud 入口已改用直连域名 release.17lumen.com（.cloud 为 CF Tunnel，偶发超时）
+    ALLOWED_HOSTS = {"192.168.186.96:8765", "release.17lumen.com", "release.17lumen.cloud", "123.56.66.84:8765"}
     from urllib.parse import urlparse
     _hp = urlparse(args.host)
     _port = _hp.port or (443 if _hp.scheme == "https" else 80)
